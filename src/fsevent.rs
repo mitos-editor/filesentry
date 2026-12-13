@@ -66,7 +66,7 @@ unsafe extern "C" {
     fn FSEventStreamCreate(
         allocator: *const c_void,
         callback: FSEventStreamCallback,
-        context: *const FSEventStreamContext,
+        context: *mut FSEventStreamContext,
         paths_to_watch: CFArrayRef,
         since_when: FSEventStreamEventId,
         latency: CFTimeInterval,
@@ -167,35 +167,14 @@ impl FsEventWatcher {
                 self.last_event_id
                     .store(since_when, atomic::Ordering::Relaxed);
             }
-            // The stream owns this heap `CallbackInfo` and frees it via
-            // `release_callback` only after the last callback, so an in-flight
-            // callback can never outlive the data it reads. See `CallbackInfo` for
-            // why it holds `Arc` clones rather than `self`.
-            let info = Box::into_raw(Box::new(CallbackInfo {
+            let info = Arc::new(CallbackInfo {
                 state: self.state.clone(),
                 changes: self.changes.clone(),
                 last_event_id: self.last_event_id.clone(),
-            }));
-            let mut context = FSEventStreamContext {
-                version: 0,
-                info: info as *mut c_void,
-                retain: None,
-                release: Some(release_callback),
-                copy_description: None,
-            };
-            let stream = FSEventStreamCreate(
-                ptr::null(),
-                callback,
-                &mut context,
-                paths,
-                since_when,
-                0.1, // latency seconds; the worker also debounces via settle_time
-                K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER | K_FS_EVENT_STREAM_CREATE_FLAG_WATCH_ROOT,
-            );
+            });
+            let stream = create_stream(info, paths, since_when);
             CFRelease(paths as *const c_void);
             if stream.is_null() {
-                // No stream took ownership of `info`, so free it here.
-                drop(Box::from_raw(info));
                 return Err(io::Error::other("FSEventStreamCreate failed"));
             }
             FSEventStreamSetDispatchQueue(stream, self.queue);
@@ -316,17 +295,54 @@ unsafe fn cf_paths(paths: &[CanonicalPathBuf]) -> CFArrayRef {
 
 /// Heap payload handed to the FSEvents callback via the stream context's `info`.
 /// Holds clones of the `Arc`s the callback touches (not the whole `FsEventWatcher`,
-/// which would create a stream <-> watcher reference cycle). Freed by
-/// `release_callback` when the stream is released.
+/// which would create a stream <-> watcher reference cycle).
 struct CallbackInfo {
     state: Arc<WatcherState>,
     changes: Arc<PendingChangesLock>,
     last_event_id: Arc<AtomicU64>,
 }
 
-/// Called by FSEvents when the stream is released; frees the `CallbackInfo` box.
+/// # Safety
+/// `paths` must be a live CFArray of CFStrings for the duration of the call.
+unsafe fn create_stream(
+    info: Arc<CallbackInfo>,
+    paths: CFArrayRef,
+    since_when: FSEventStreamEventId,
+) -> FSEventStreamRef {
+    // Keep the caller's strong reference through creation. FSEvents retains its
+    // own reference and can release it before a failed create returns.
+    let info = Arc::into_raw(info);
+    let mut context = FSEventStreamContext {
+        version: 0,
+        info: info.cast_mut().cast(),
+        retain: Some(retain_callback),
+        release: Some(release_callback),
+        copy_description: None,
+    };
+    unsafe {
+        let stream = FSEventStreamCreate(
+            ptr::null(),
+            callback,
+            &mut context,
+            paths,
+            since_when,
+            0.1, // latency seconds; the worker also debounces via settle_time
+            K_FS_EVENT_STREAM_CREATE_FLAG_NO_DEFER | K_FS_EVENT_STREAM_CREATE_FLAG_WATCH_ROOT,
+        );
+        drop(Arc::from_raw(info));
+        stream
+    }
+}
+
+extern "C" fn retain_callback(info: *const c_void) -> *const c_void {
+    // The Rust caller keeps its Arc alive while FSEvents retains the context.
+    unsafe { Arc::<CallbackInfo>::increment_strong_count(info.cast()) };
+    info
+}
+
 extern "C" fn release_callback(info: *const c_void) {
-    drop(unsafe { Box::from_raw(info as *mut CallbackInfo) });
+    // Release the strong reference acquired by retain_callback.
+    unsafe { Arc::<CallbackInfo>::decrement_strong_count(info.cast()) };
 }
 
 /// FSEvents callback (runs on the dispatch queue). Each entry is a changed
@@ -437,6 +453,41 @@ mod tests {
     use crate::path::CanonicalPathBuf;
     use crate::Watcher;
     use std::path::Path;
+
+    #[test]
+    fn native_stream_balances_context_reference() {
+        use super::{cf_paths, create_stream, FSEventStreamRelease, FSEventsGetCurrentEventId};
+        use core_foundation_sys::base::CFRelease;
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+
+        let watcher = Watcher::new_impl(false).unwrap();
+        let info = Arc::new(CallbackInfo {
+            state: watcher.state.clone(),
+            changes: watcher.notify.changes.clone(),
+            last_event_id: watcher.notify.last_event_id.clone(),
+        });
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().canonicalize().unwrap();
+        let valid_paths = [CanonicalPathBuf::assert_canonicalized(&path)];
+        for (roots, should_create) in [(&[][..], false), (&valid_paths[..], true)] {
+            unsafe {
+                let paths = cf_paths(roots);
+                let stream = create_stream(info.clone(), paths, FSEventsGetCurrentEventId());
+                CFRelease(paths.cast());
+                assert_eq!(!stream.is_null(), should_create);
+                if should_create {
+                    assert_eq!(Arc::strong_count(&info), 2);
+                    FSEventStreamRelease(stream);
+                }
+            }
+            let deadline = Instant::now() + Duration::from_secs(2);
+            while Arc::strong_count(&info) != 1 && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert_eq!(Arc::strong_count(&info), 1);
+        }
+    }
 
     /// A panicking handler poisons the config mutex; the callback must still record
     /// events rather than `.unwrap()` and abort across the `extern "C"` frame.
